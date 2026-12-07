@@ -33,7 +33,6 @@ import java.security.interfaces.RSAPublicKey;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collections;
-import io.github.abdurazaaqmohammed.util.io.RemoteProgress;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Locale;
@@ -386,7 +385,6 @@ public final class SftpClient implements RemoteClient {
             int count = source.read(buffer, 0, want);
             if (count <= 0) throw new IOException("Source ended inside the range");
             file.write(offset + sent, buffer, 0, count);
-            RemoteProgress.bytes(count, null, null);
             sent += count;
         }
     }
@@ -401,8 +399,95 @@ public final class SftpClient implements RemoteClient {
             if (count <= 0) throw new IOException("Remote file ended inside the range");
             destination.write(buffer, 0, count);
             received += count;
-            RemoteProgress.bytes(count, null, null);
         }
     }
 
     @Override public void mkdir(String path) throws IOException {
+        WebDavClient.requireNonRoot(path);
+        try { sftp.mkdir(remotePath(path)); }
+        catch (IOException e) { throw io("mkdir", path, e); }
+    }
+
+    @Override public void rename(String path, String destination) throws IOException {
+        WebDavClient.requireNonRoot(path);
+        WebDavClient.requireNonRoot(destination);
+        try { sftp.rename(remotePath(path), remotePath(destination)); }
+        catch (IOException e) { throw io("rename", path + " -> " + destination, e); }
+    }
+
+    @Override public void delete(String path, boolean directory) throws IOException {
+        WebDavClient.requireNonRoot(path);
+        try {
+            if (directory) deleteRecursive(path);
+            else sftp.rm(remotePath(path));
+        } catch (IOException e) { throw io("delete", path, e); }
+    }
+
+    private void deleteRecursive(String path) throws IOException {
+        for (RemoteResourceInfo info : sftp.ls(remotePath(path))) {
+            String name = info.getName();
+            if (name.equals(".") || name.equals("..")) continue;
+            String child = RemotePath.child(RemotePath.normalize(path), name);
+            if (info.isDirectory()) deleteRecursive(child);
+            else sftp.rm(remotePath(child));
+        }
+        sftp.rmdir(remotePath(path));
+    }
+
+    /** sshj 0.38.0 exposes no statvfs; storage space stays unknown. */
+    @Override public RemoteSpace space() { return null; }
+
+    @Override public void close() {
+        try { sftp.close(); } catch (Exception ignored) {}
+        closeQuietly();
+    }
+
+    private void closeQuietly() {
+        try { if (ssh.isConnected()) ssh.disconnect(); } catch (Exception ignored) {}
+        if (keyTempFile != null) {
+            //noinspection ResultOfMethodCallIgnored
+            keyTempFile.delete();
+            keyTempFile = null;
+        }
+    }
+
+    private static void closeFile(RemoteFile file) {
+        if (file != null) try { file.close(); } catch (Exception ignored) {}
+    }
+
+    /**
+     * A bulk read or write reaches the server as one SFTP request, and every
+     * server rejects requests above its packet limit, so the big buffers stay on
+     * our side and the wire sees packet-sized chunks.
+     */
+    private static OutputStream packetSized(OutputStream destination) {
+        return new FilterOutputStream(destination) {
+            @Override public void write(int one) throws IOException { out.write(one); }
+
+            @Override public void write(byte[] buffer, int offset, int length) throws IOException {
+                for (int sent = 0; sent < length; ) {
+                    int count = Math.min(RANGE_PACKET, length - sent);
+                    out.write(buffer, offset + sent, count);
+                    sent += count;
+                }
+            }
+        };
+    }
+
+    private static InputStream packetSized(InputStream source) {
+        return new FilterInputStream(source) {
+            @Override public int read(byte[] buffer, int offset, int length) throws IOException {
+                return super.read(buffer, offset, Math.min(length, RANGE_PACKET));
+            }
+        };
+    }
+
+    private static void copy(InputStream source, OutputStream destination) throws IOException {
+        byte[] buffer = new byte[BUFFER_SIZE];
+        int n;
+        while ((n = source.read(buffer)) != -1) {
+            if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException("Transfer cancelled");
+            destination.write(buffer, 0, n);
+        }
+    }
+}

@@ -3,6 +3,7 @@ package io.github.abdurazaaqmohammed.feature.files.network;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.FilterOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.RandomAccessFile;
@@ -15,6 +16,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.nio.file.StandardCopyOption;
 
 import io.github.abdurazaaqmohammed.util.io.ChunkedCopy;
+import io.github.abdurazaaqmohammed.util.io.TransferCancelledException;
 import io.github.abdurazaaqmohammed.util.io.FileUtils;
 import io.github.abdurazaaqmohammed.util.io.RemoteProgress;
 import io.github.abdurazaaqmohammed.util.io.ParallelTransfer;
@@ -43,21 +45,21 @@ public final class RemoteTransfers {
         List<RemoteEntry> files = new ArrayList<>();
         List<File> targets = new ArrayList<>();
         final AtomicLong received = new AtomicLong();
-        final FileUtils.TransferListener listener = new FileUtils.TransferListener() {
+        final FileUtils.TransferListener progress = new FileUtils.TransferListener() {
             @Override public void onFile(File from, File to) {
                 if (listener != null) listener.onFile(from, to);
             }
             @Override public void onBytes(long n) { RemoteProgress.bytes(n, received, listener); }
             @Override public void checkpoint() { if (listener != null) listener.checkpoint(); }
         };
-        collect(connections.get(0), root, destination, files, targets, listener);
+        collect(connections.get(0), root, destination, files, targets, progress);
         if (files.isEmpty()) return;
 
         // A single large file is not a list: splitting it by byte range is the
         // only way several sessions help, and it needs a server that supports ranges.
         if (files.size() == 1 && connections.get(0).supportsRanges()
                 && ChunkedCopy.worthSplitting(files.get(0).size, connections.size())) {
-            downloadChunked(connections, files.get(0), targets.get(0), listener);
+            downloadChunked(connections, files.get(0), targets.get(0), progress, received);
             return;
         }
 
@@ -68,10 +70,10 @@ public final class RemoteTransfers {
             final File target = targets.get(i);
             tasks.add(() -> {
                 RemoteClient worker = connections.get(Math.floorMod(next.getAndIncrement(), connections.size()));
-                downloadFile(worker, entry, target, listener);
+                downloadFile(worker, entry, target, progress, received);
             });
         }
-        ParallelTransfer.run(Math.min(connections.size(), files.size()), tasks, listener.control());
+        ParallelTransfer.run(Math.min(connections.size(), files.size()), tasks, progress.control());
     }
 
     /** Creates folders and records every leaf, so the parallel phase is pure byte movement. */
@@ -93,7 +95,7 @@ public final class RemoteTransfers {
     }
 
     private static void downloadFile(RemoteClient source, RemoteEntry entry, File destination,
-                                     FileUtils.TransferListener listener) throws IOException {
+                                     FileUtils.TransferListener listener, AtomicLong received) throws IOException {
         if (destination.exists()) throw new IOException("Destination already exists: " + destination.getName());
         if (listener != null) {
             listener.checkpoint();
@@ -126,7 +128,7 @@ public final class RemoteTransfers {
 
     /** One large file, one reserved range per connection, written in parallel. */
     static void downloadChunked(List<RemoteClient> connections, RemoteEntry entry, File destination,
-                                        FileUtils.TransferListener listener) throws IOException {
+                                        FileUtils.TransferListener listener, AtomicLong received) throws IOException {
         if (destination.exists()) throw new IOException("Destination already exists: " + destination.getName());
         if (listener != null) {
             listener.checkpoint();
@@ -188,7 +190,7 @@ public final class RemoteTransfers {
         }
 
         @Override public void write(byte[] buffer, int offset, int length) throws IOException {
-            if (Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException("Transfer cancelled");
+            if (Thread.currentThread().isInterrupted()) throw new TransferCancelledException();
             if (listener != null) listener.checkpoint();
             if (length < 0 || sent > this.length - length) throw new IOException("Server returned more bytes than the requested range");
             file.seek(start + sent);
