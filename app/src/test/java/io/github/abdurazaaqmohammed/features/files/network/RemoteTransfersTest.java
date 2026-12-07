@@ -61,7 +61,7 @@ public class RemoteTransfersTest {
         };
         File output = new File(temporary.getRoot(), "short");
         assertThrows(IOException.class, () -> RemoteTransfers.downloadChunked(
-                java.util.Arrays.asList(client, client), new RemoteEntry("source", false, 8 * 1024 * 1024, 0), output, null));
+                java.util.Arrays.asList(client, client), new RemoteEntry("source", false, 8 * 1024 * 1024, 0), output, null, new java.util.concurrent.atomic.AtomicLong()));
         assertFalse(output.exists());
     }
 
