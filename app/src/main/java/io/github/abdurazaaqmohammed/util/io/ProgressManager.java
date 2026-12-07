@@ -429,7 +429,7 @@ public class ProgressManager {
     }
 
     /** Absolute source/destination paths of the current item; either may be null. */
-    public ProgressManager setPaths(String from, String to) {
+    public synchronized ProgressManager setPaths(String from, String to) {
         this.fromPath = from;
         this.toPath = to;
         return this;
@@ -507,13 +507,16 @@ public class ProgressManager {
         return new FileUtils.TransferListener() {
             @Override
             public void onFile(File source, File destination) {
+                control.checkpoint();
                 // The item being worked on is the destination when there is one
                 // (copy/move/extract write it), otherwise the source (delete,
                 // compress reading a file).
                 File shown = destination != null ? destination : source;
+                setPaths(source == null ? null : source.getAbsolutePath(),
+                        destination == null ? null : destination.getAbsolutePath());
                 if (shown != null) fileName = shown.getName();
-                if (source != null) fromPath = source.getAbsolutePath();
-                if (destination != null) toPath = destination.getAbsolutePath();
+                // setPaths updates both cross-worker progress fields atomically.
+
             }
 
             @Override

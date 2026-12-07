@@ -47,6 +47,9 @@ jobs:
           print(f"Total replacements: {count}")
           PY
 
+      - name: Test transfers
+        run: ./gradlew :app:testFullDebugUnitTest --tests 'io.github.abdurazaaqmohammed.feature.files.network.RemoteTransfersTest' --stacktrace || grep -A 20 -B 2 '<failure' app/build/test-results/testFullDebugUnitTest/*.xml
+
       - name: Build APK
         run: ./gradlew assembleFullRelease
 

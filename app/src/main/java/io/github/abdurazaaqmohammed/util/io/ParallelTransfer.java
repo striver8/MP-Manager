@@ -1,132 +1,79 @@
 package io.github.abdurazaaqmohammed.util.io;
 
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
-import java.util.concurrent.ThreadFactory;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
-/**
- * Runs independent copy tasks on a small fixed pool.
- *
- * <p>A batch of files is a set of unrelated byte streams: one worker can own
- * one file while another owns the next, which is the transfer model MT Manager
- * exposes as "multi-threaded copy". Serially the batch pays every per-file
- * latency (open, close, fsync, FUSE round trips) end to end; with four workers
- * those latencies overlap instead of adding up.
- *
- * <p>Semantics are the serial ones the callers already had: the first real
- * failure stops the batch, cancelling the dialog unwinds every worker through
- * {@link TransferControl#checkpoint()}, and an interrupted pool never leaves a
- * thread behind.
- */
+/** Workers for one local/remote transfer batch. */
 public final class ParallelTransfer {
-
-    public static final int MIN_THREADS = 1;
-    public static final int MAX_THREADS = 8;
-    public static final int DEFAULT_THREADS = 4;
-
-    /** Worker count from the transfer settings; context-free callers read it here. */
+    public static final int MIN_THREADS = 1, MAX_THREADS = 8, DEFAULT_THREADS = 4;
     private static volatile int configured = DEFAULT_THREADS;
-
-    /** One unit of independent work; usually the copy of one file or folder. */
-    public interface Task {
-        void run() throws Exception;
-    }
-
-    private ParallelTransfer() {
-    }
-
-    public static int clamp(int threads) {
-        return Math.max(MIN_THREADS, Math.min(MAX_THREADS, threads));
-    }
-
-    /** Workers configured by {@code UiPrefs#setTransferThreads}, for callers with no context. */
     public static int configured() { return configured; }
-
     public static void setConfigured(int threads) { configured = clamp(threads); }
+    public interface Task { void run() throws Exception; }
+    public static int clamp(int threads) { return Math.max(MIN_THREADS, Math.min(MAX_THREADS, threads)); }
 
-    /**
-     * Runs every task, keeping at most {@code threads} in flight.
-     *
-     * <p>With one thread (or a single task) this is a plain loop, so the setting
-     * at 1 behaves exactly like the code before this class existed.
-     */
+    /** Propagate interruption/failure, then wait for worker-owned resources to close. */
     public static void run(int threads, List<Task> tasks, TransferControl control) throws IOException {
         if (tasks == null || tasks.isEmpty()) return;
-        int workers = clamp(threads);
-        if (workers <= 1 || tasks.size() == 1) {
+        int workers = Math.min(clamp(threads), tasks.size());
+        if (workers <= 1) {
             for (Task task : tasks) {
                 if (control != null) control.checkpoint();
-                try {
-                    task.run();
-                } catch (RuntimeException e) {
-                    throw e;
-                } catch (Exception e) {
-                    throw new IOException(e);
-                }
+                try { task.run(); }
+                catch (RuntimeException | IOException e) { throw e; }
+                catch (Exception e) { throw new IOException(e); }
             }
             return;
         }
-
+        final AtomicReference<Throwable> failure = new AtomicReference<>();
         final AtomicInteger named = new AtomicInteger();
-        ThreadFactory factory = r -> {
-            Thread thread = new Thread(r, "mp-transfer-" + named.incrementAndGet());
+        final ExecutorService pool = Executors.newFixedThreadPool(workers, runnable -> {
+            Thread thread = new Thread(runnable, "mp-transfer-" + named.incrementAndGet());
             thread.setDaemon(true);
             return thread;
-        };
-        ExecutorService pool = Executors.newFixedThreadPool(Math.min(workers, tasks.size()), factory);
-        final Object failureLock = new Object();
-        final Throwable[] first = new Throwable[1];
-        final AtomicBoolean stop = new AtomicBoolean();
-        List<Future<?>> futures = new ArrayList<>(tasks.size());
+        });
+        boolean callerInterrupted = false;
         try {
             for (Task task : tasks) {
-                futures.add(pool.submit(() -> {
-                    if (stop.get() && first[0] != null) return null;
-                    // A pause parks this worker; a cancel unwinds it.
-                    if (control != null) control.checkpoint();
+                pool.execute(() -> {
+                    if (failure.get() != null) return;
                     try {
+                        if (control != null) control.checkpoint();
                         task.run();
-                    } catch (Throwable t) {
-                        synchronized (failureLock) {
-                            if (first[0] == null) first[0] = t;
-                        }
-                        stop.set(true);
-                        // The pool needs a checked exception here; the real
-                        // cause is kept in first[0] and rethrown below.
-                        throw t instanceof Exception ? (Exception) t : new IllegalStateException(t);
+                    } catch (Throwable error) {
+                        // Failure can start while the producer is still submitting tasks.
+                        // Interrupt every currently running worker and discard queued ones.
+                        failure.compareAndSet(null, error);
+                        pool.shutdownNow();
                     }
-                    return null;
-                }));
+                });
             }
             pool.shutdown();
-            boolean interrupted = false;
-            for (Future<?> future : futures) {
-                try {
-                    future.get();
-                } catch (ExecutionException ignored) {
-                    // The cause is already recorded in first[0].
-                } catch (InterruptedException e) {
-                    interrupted = true;
-                    break;
+            boolean finished = false;
+            while (!finished) {
+                try { finished = pool.awaitTermination(1, TimeUnit.DAYS); }
+                catch (InterruptedException interrupted) {
+                    callerInterrupted = true;
+                    failure.compareAndSet(null, new InterruptedIOException("Transfer interrupted"));
+                    pool.shutdownNow();
                 }
             }
-            if (interrupted) Thread.currentThread().interrupt();
         } finally {
             pool.shutdownNow();
+            if (callerInterrupted) Thread.currentThread().interrupt();
         }
-
-        Throwable failure = first[0];
-        if (failure == null) return;
-        if (failure instanceof RuntimeException) throw (RuntimeException) failure;
-        if (failure instanceof IOException) throw (IOException) failure;
-        if (failure instanceof Exception) throw new IOException(failure);
-        throw new IOException(failure);
+        Throwable error = failure.get();
+        if (error == null) return;
+        if (error instanceof RuntimeException) throw (RuntimeException) error;
+        if (error instanceof IOException) throw (IOException) error;
+        if (error instanceof Exception) throw new IOException(error);
+        throw new IOException(error);
     }
 }

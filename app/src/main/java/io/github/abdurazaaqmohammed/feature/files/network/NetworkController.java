@@ -21,6 +21,7 @@ import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FilterInputStream;
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.io.InputStream;
 import java.io.InterruptedIOException;
 import java.io.RandomAccessFile;
@@ -397,7 +398,7 @@ public final class NetworkController {
                     checkpoint();
                     planUpload((File) item, destination.entry.path, pool, next, tasks, listener);
                 }
-                ParallelTransfer.run(threads, tasks, null);
+                ParallelTransfer.run(threads, tasks, listener == null ? null : listener.control());
             } finally {
                 closeHelpers(extra);
             }
@@ -490,23 +491,32 @@ public final class NetworkController {
             for (File child : children) planUpload(child, path, pool, next, tasks, listener);
         } else if (!(source instanceof SafFile) && pool.get(0).supportsRanges()
                 && ChunkedCopy.worthSplitting(source.length(), pool.size())) {
-            // A big single file gets one reserved range per connection, so the
-            // upload is byte-parallel instead of one session in the bottleneck.
-            // The file is reserved here, on the control session, before any
-            // worker starts writing into it.
             final String target = path;
             final long size = source.length();
-            pool.get(0).createReserved(target, size);
-            final long[] ranges = ChunkedCopy.ranges(size, pool.size());
-            for (int i = 0; i < ranges.length; i += 2) {
-                final long start = ranges[i];
-                final long length = ranges[i + 1] - ranges[i];
-                tasks.add(() -> {
-                    checkpoint();
-                    if (listener != null) listener.checkpoint();
-                    RemoteClient worker = pool.get(Math.floorMod(next.getAndIncrement(), pool.size()));
-                    uploadRange(source, worker, target, start, length, listener);
-                });
+            final String staging = parent + "/.mp-upload-" + UUID.randomUUID() + ".part";
+            if (listener != null) listener.onFile(source, new File("/network/" + path));
+            try {
+                pool.get(0).createReserved(staging, size);
+                final long[] ranges = ChunkedCopy.ranges(size, pool.size());
+                List<ParallelTransfer.Task> rangesToUpload = new ArrayList<>();
+                for (int i = 0; i < ranges.length; i += 2) {
+                    final long start = ranges[i];
+                    final long length = ranges[i + 1] - ranges[i];
+                    final int connectionIndex = i / 2;
+                    rangesToUpload.add(() -> uploadRange(source, pool.get(connectionIndex), staging, start, length, listener));
+                }
+                // One range is only a part of one file; rename after all workers join.
+                ParallelTransfer.run(rangesToUpload.size(), rangesToUpload,
+                        listener == null ? null : listener.control());
+                RemoteEntry written = pool.get(0).stat(staging);
+                if (written == null || written.size != size)
+                    throw new IOException("Upload size does not match; source may have changed");
+                if (pool.get(0).stat(target) != null)
+                    throw new IOException("Destination already exists: " + source.getName());
+                pool.get(0).rename(staging, target);
+            } catch (IOException | RuntimeException e) {
+                try { pool.get(0).delete(staging, false); } catch (Exception ignored) {}
+                throw e;
             }
         } else {
             final String target = path;
@@ -557,8 +567,10 @@ public final class NetworkController {
 
                 @Override public int read(byte[] buffer, int off, int want) throws IOException {
                     if (listener != null) listener.checkpoint();
+                    if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException("Transfer cancelled");
                     if (remaining[0] <= 0) return -1;
                     int count = input.read(buffer, off, (int) Math.min(want, remaining[0]));
+                    if (count < 0) throw new IOException("Source changed during upload");
                     if (count > 0) {
                         remaining[0] -= count;
                         if (listener != null) listener.onBytes(count);
@@ -584,6 +596,7 @@ public final class NetworkController {
         RecyclerView opposite = activity.findViewById(sourcePane1 ? R.id.listViewPane2 : R.id.listViewPane1);
         boolean supported = opposite.getAdapter() instanceof MainFilesArrayAdapter
                 || opposite.getAdapter() instanceof RemoteFilesArrayAdapter;
+        io.github.abdurazaaqmohammed.util.io.ProgressManager progress = new io.github.abdurazaaqmohammed.util.io.ProgressManager(activity, true).setControllable(true).show();
         runOperation(activity.getString(move ? R.string.move : android.R.string.copy), () -> {
             if (!supported || destination == null || destination instanceof FTPFileWrapper
                     || (other != null && other.isInZip))
@@ -597,7 +610,7 @@ public final class NetworkController {
                     File local = new File(staging, source.getName());
                     List<RemoteClient> pool = transferPool(source);
                     try {
-                        RemoteTransfers.downloadTree(pool, source.entry, local, null);
+                        RemoteTransfers.downloadTree(pool, source.entry, local, progress.listener());
                     } finally {
                         closeHelpers(pool.subList(1, pool.size()));
                     }
@@ -616,14 +629,14 @@ public final class NetworkController {
                 File target = new File(destination, source.getName());
                 List<RemoteClient> pool = transferPool(source);
                 try {
-                    RemoteTransfers.downloadTree(pool, source.entry, target, null);
+                    RemoteTransfers.downloadTree(pool, source.entry, target, progress.listener());
                 } finally {
                     closeHelpers(pool.subList(1, pool.size()));
                 }
             }
             checkpoint();
             if (move) source.connection.client.delete(source.entry.path, source.isDirectory());
-        }, activity::refreshAllPanes);
+        }, () -> { progress.dismiss(); activity.refreshAllPanes(); });
     }
 
     public boolean canCopyOut(RemoteFile source, boolean sourcePane1) {
