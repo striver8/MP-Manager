@@ -54,6 +54,17 @@ public class RemoteTransfersTest {
         @Override public void close() {}
     }
 
+    @Test public void smallDownloadCountsItsBytes() throws Exception {
+        MemoryClient client = new MemoryClient(false);
+        AtomicLong progress = new AtomicLong();
+        File destination = new File(folder.getRoot(), "small.bin");
+        RemoteTransfers.download(client, new RemoteEntry("small.bin", false, 5, 0), destination, new FileUtils.TransferListener() {
+            @Override public void onBytes(long n) { progress.addAndGet(n); }
+        });
+        assertArrayEquals(MemoryClient.DATA, java.nio.file.Files.readAllBytes(destination.toPath()));
+        assertEquals(5, progress.get());
+    }
+
     @Test public void truncatedRangeIsRejected() throws Exception {
         RemoteClient client = new MemoryClient() {
             @Override public boolean supportsRanges() { return true; }
