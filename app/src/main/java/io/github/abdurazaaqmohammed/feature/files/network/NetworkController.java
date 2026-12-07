@@ -502,7 +502,8 @@ public final class NetworkController {
                 for (int i = 0; i < ranges.length; i += 2) {
                     final long start = ranges[i];
                     final long length = ranges[i + 1] - ranges[i];
-                    rangesToUpload.add(() -> uploadRange(source, pool.get(i / 2), staging, start, length, listener));
+                    final int connectionIndex = i / 2;
+                    rangesToUpload.add(() -> uploadRange(source, pool.get(connectionIndex), staging, start, length, listener));
                 }
                 // One range is only a part of one file; rename after all workers join.
                 ParallelTransfer.run(rangesToUpload.size(), rangesToUpload,
