@@ -48,7 +48,7 @@ jobs:
           PY
 
       - name: Test transfers
-        run: ./gradlew :app:testFullReleaseUnitTest --tests 'io.github.abdurazaaqmohammed.feature.files.network.RemoteTransfersTest'
+        run: ./gradlew :app:testFullDebugUnitTest --tests 'io.github.abdurazaaqmohammed.feature.files.network.RemoteTransfersTest'
 
       - name: Build APK
         run: ./gradlew assembleFullRelease
