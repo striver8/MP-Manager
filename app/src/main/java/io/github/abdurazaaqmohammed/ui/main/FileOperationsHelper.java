@@ -790,10 +790,11 @@ public class FileOperationsHelper {
         if (source.isDirectory()) {
             if (!target.exists()) {
                 //noinspection ResultOfMethodCallIgnored
-                target.mkdirs();
+                if (!target.isDirectory() && !target.mkdirs())
+                throw new IllegalStateException("Cannot create destination folder: " + target.getPath());
             }
             String[] children = source.list();
-            if (children == null) return;
+            if (children == null) throw new IllegalStateException("Cannot read source folder: " + source.getPath());
             for (String child : children) {
                 planCopyTree(new File(source, child), new File(target, child), tasks, counter, totalFiles, listener);
             }
@@ -815,10 +816,11 @@ public class FileOperationsHelper {
         if (source.isDirectory()) {
             if (!target.exists()) {
                 //noinspection ResultOfMethodCallIgnored
-                target.mkdirs();
+                if (!target.isDirectory() && !target.mkdirs())
+                throw new IllegalStateException("Cannot create destination folder: " + target.getPath());
             }
             String[] children = source.list();
-            if (children == null) return;
+            if (children == null) throw new IllegalStateException("Cannot read source folder: " + source.getPath());
             for (String child : children) {
                 planMoveTree(new File(source, child), new File(target, child), tasks, counter, totalFiles, listener);
             }
@@ -833,7 +835,7 @@ public class FileOperationsHelper {
                 throw new IOException("Move failed, copy mismatch: " + from.getName());
             }
             //noinspection ResultOfMethodCallIgnored
-            from.delete();
+            if (!from.delete()) throw new IOException("Copied, but could not delete source: " + from.getName());
             advanceActiveProgress(counter.addAndGet(1), totalFiles);
         });
     }

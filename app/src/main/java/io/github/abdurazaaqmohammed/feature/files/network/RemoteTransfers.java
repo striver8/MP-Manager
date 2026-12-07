@@ -11,9 +11,12 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.nio.file.StandardCopyOption;
 
 import io.github.abdurazaaqmohammed.util.io.ChunkedCopy;
 import io.github.abdurazaaqmohammed.util.io.FileUtils;
+import io.github.abdurazaaqmohammed.util.io.RemoteProgress;
 import io.github.abdurazaaqmohammed.util.io.ParallelTransfer;
 
 /** Recursive transfers with fail-on-conflict and delete-source-only-after-success semantics. */
@@ -39,6 +42,14 @@ public final class RemoteTransfers {
         if (destination.exists()) throw new IOException("Destination already exists: " + destination.getName());
         List<RemoteEntry> files = new ArrayList<>();
         List<File> targets = new ArrayList<>();
+        final AtomicLong received = new AtomicLong();
+        final FileUtils.TransferListener listener = new FileUtils.TransferListener() {
+            @Override public void onFile(File from, File to) {
+                if (listener != null) listener.onFile(from, to);
+            }
+            @Override public void onBytes(long n) { RemoteProgress.bytes(n, received, listener); }
+            @Override public void checkpoint() { if (listener != null) listener.checkpoint(); }
+        };
         collect(connections.get(0), root, destination, files, targets, listener);
         if (files.isEmpty()) return;
 
@@ -60,7 +71,7 @@ public final class RemoteTransfers {
                 downloadFile(worker, entry, target, listener);
             });
         }
-        ParallelTransfer.run(Math.min(connections.size(), files.size()), tasks, null);
+        ParallelTransfer.run(Math.min(connections.size(), files.size()), tasks, listener.control());
     }
 
     /** Creates folders and records every leaf, so the parallel phase is pure byte movement. */
@@ -91,12 +102,21 @@ public final class RemoteTransfers {
         File temporary = File.createTempFile(".mp-download-", ".part", destination.getParentFile());
         try {
             try (FileOutputStream output = new FileOutputStream(temporary)) {
-                source.download(entry.path, output);
+                source.download(entry.path, new FilterOutputStream(output) {
+                    @Override public void write(byte[] b, int off, int len) throws IOException {
+                        RemoteProgress.bytes(len, received, listener);
+                        out.write(b, off, len);
+                    }
+                    @Override public void write(int b) throws IOException {
+                        RemoteProgress.bytes(1, received, listener);
+                        out.write(b);
+                    }
+                });
                 output.getFD().sync();
             }
             if (entry.size > 0 && temporary.length() != entry.size)
                 throw new IOException("Downloaded size does not match; source may have changed");
-            Files.move(temporary.toPath(), destination.toPath());
+            Files.move(temporary.toPath(), destination.toPath(), StandardCopyOption.ATOMIC_MOVE);
         } finally {
             //noinspection ResultOfMethodCallIgnored
             temporary.delete();
@@ -105,14 +125,15 @@ public final class RemoteTransfers {
     }
 
     /** One large file, one reserved range per connection, written in parallel. */
-    private static void downloadChunked(List<RemoteClient> connections, RemoteEntry entry, File destination,
+    static void downloadChunked(List<RemoteClient> connections, RemoteEntry entry, File destination,
                                         FileUtils.TransferListener listener) throws IOException {
         if (destination.exists()) throw new IOException("Destination already exists: " + destination.getName());
         if (listener != null) {
             listener.checkpoint();
             listener.onFile(new File("/network/" + entry.path), destination);
         }
-        long size = entry.size;
+        final long size = entry.size;
+        // The wrapper above owns byte accounting for both serial and ranged downloads.
         long[] ranges = ChunkedCopy.ranges(size, connections.size());
         File temporary = File.createTempFile(".mp-download-", ".part", destination.getParentFile());
         try {
@@ -125,17 +146,17 @@ public final class RemoteTransfers {
                     if (listener != null) listener.checkpoint();
                     RemoteClient worker = connections.get(Math.floorMod(next.getAndIncrement(), connections.size()));
                     try (RandomAccessFile output = new RandomAccessFile(temporary, "rw")) {
-                        worker.downloadRange(entry.path, start, length, new RangedFileOutput(output, start));
+                        worker.downloadRange(entry.path, start, length, new RangedFileOutput(output, start, length, listener, received));
                     }
                 });
             }
-            ParallelTransfer.run(Math.min(connections.size(), tasks.size()), tasks, null);
+            ParallelTransfer.run(Math.min(connections.size(), tasks.size()), tasks, listener.control());
             try (RandomAccessFile output = new RandomAccessFile(temporary, "r")) {
                 output.getFD().sync();
-                if (output.length() != size)
+                if (output.length() != size || received.get() != size)
                     throw new IOException("Downloaded size does not match; source may have changed");
             }
-            Files.move(temporary.toPath(), destination.toPath());
+            Files.move(temporary.toPath(), destination.toPath(), StandardCopyOption.ATOMIC_MOVE);
         } finally {
             //noinspection ResultOfMethodCallIgnored
             temporary.delete();
@@ -148,10 +169,17 @@ public final class RemoteTransfers {
         private final RandomAccessFile file;
         private final long start;
         private long sent;
+        private final long length;
+        private final FileUtils.TransferListener listener;
+        private final AtomicLong received;
 
-        RangedFileOutput(RandomAccessFile file, long start) {
+        RangedFileOutput(RandomAccessFile file, long start, long length,
+                         FileUtils.TransferListener listener, AtomicLong received) {
             this.file = file;
             this.start = start;
+            this.length = length;
+            this.listener = listener;
+            this.received = received;
         }
 
         @Override public void write(int b) throws IOException {
@@ -160,9 +188,14 @@ public final class RemoteTransfers {
         }
 
         @Override public void write(byte[] buffer, int offset, int length) throws IOException {
+            if (Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException("Transfer cancelled");
+            if (listener != null) listener.checkpoint();
+            if (length < 0 || sent > this.length - length) throw new IOException("Server returned more bytes than the requested range");
             file.seek(start + sent);
             file.write(buffer, offset, length);
             sent += length;
+            received.addAndGet(length);
+            if (listener != null) listener.onBytes(length);
         }
     }
 

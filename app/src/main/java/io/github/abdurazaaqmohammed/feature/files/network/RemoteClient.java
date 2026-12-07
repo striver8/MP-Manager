@@ -34,11 +34,11 @@ public interface RemoteClient extends Closeable {
     }
 
     /**
-     * Creates {@code path} reserved at exactly {@code size} bytes. Workers then
-     * fill their own ranges with {@link #uploadRange}.
+     * Creates a temporary file with the requested size for a later atomic rename.
+     * No bytes are published at the final target until all workers finish.
      */
     default void createReserved(String path, long size) throws IOException {
-        upload(path, new java.io.ByteArrayInputStream(new byte[0]), 0);
+        throw new IOException("Ranged uploads are not supported by this server");
     }
 
     /**

@@ -54,6 +54,17 @@ public class RemoteTransfersTest {
         @Override public void close() {}
     }
 
+    @Test public void truncatedRangeIsRejected() throws Exception {
+        RemoteClient client = new MemoryClient() {
+            @Override public boolean supportsRanges() { return true; }
+            @Override public void downloadRange(String path, long offset, long length, OutputStream destination) {}
+        };
+        File output = new File(temporary.getRoot(), "short");
+        assertThrows(IOException.class, () -> RemoteTransfers.downloadChunked(
+                java.util.Arrays.asList(client, client), new RemoteEntry("source", false, 8 * 1024 * 1024, 0), output, null));
+        assertFalse(output.exists());
+    }
+
     @Test public void failedMoveKeepsSourceAndRemovesPartialLocalFile() throws Exception {
         MemoryClient client = new MemoryClient();
         client.files.put("source", new byte[]{1, 2, 3});

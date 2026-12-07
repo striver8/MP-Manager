@@ -78,8 +78,9 @@ public final class ChunkedCopy {
         final FileChannel sourceChannel = FileChannel.open(source.toPath(), StandardOpenOption.READ);
         final FileChannel destinationChannel;
         try {
-            destinationChannel = FileChannel.open(destination.toPath(),
-                    StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING);
+            destinationChannel = FileUtils.openOutputChannel(destination);
+            //
+
         } catch (IOException e) {
             closeQuietly(sourceChannel);
             throw e;
@@ -88,6 +89,8 @@ public final class ChunkedCopy {
             // Reserve the space up front so a range that starts after another
             // worker's still lands on a correctly sized file.
             destinationChannel.truncate(0L);
+            if (sourceChannel.size() != size)
+                throw new IOException("Source grew during copy; retry the original file");
             List<ParallelTransfer.Task> tasks = new ArrayList<>(ranges.length / 2);
             for (int i = 0; i < ranges.length / 2; i++) {
                 final long start = ranges[i * 2];
@@ -98,13 +101,18 @@ public final class ChunkedCopy {
             if (destinationChannel.size() != size)
                 throw new IOException("Copy size mismatch or source changed during copy");
             destinationChannel.force(true);
-        } catch (IOException | TransferCancelledException e) {
-            // Do not leave a truncated file that the caller reads as success.
+        } catch (Throwable e) {
+            closeQuietly(sourceChannel);
+            closeQuietly(destinationChannel);
+            //noinspection ResultOfMethodCallIgnored
             destination.delete();
             throw e;
         } finally {
             closeQuietly(sourceChannel);
             closeQuietly(destinationChannel);
+            // Delete only after the channels are released; cancelling an
+            // unopened destination never removes an older file by accident.
+
         }
     }
 
