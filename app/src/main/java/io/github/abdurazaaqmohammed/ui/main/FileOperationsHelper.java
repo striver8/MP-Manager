@@ -834,7 +834,6 @@ public class FileOperationsHelper {
             if (copySize(from) != copySize(to)) {
                 throw new IOException("Move failed, copy mismatch: " + from.getName());
             }
-            //noinspection ResultOfMethodCallIgnored
             if (!from.delete()) throw new IOException("Copied, but could not delete source: " + from.getName());
             advanceActiveProgress(counter.addAndGet(1), totalFiles);
         });

@@ -79,7 +79,6 @@ public final class ChunkedCopy {
         final FileChannel destinationChannel;
         try {
             destinationChannel = FileUtils.openOutputChannel(destination);
-            //
 
         } catch (IOException e) {
             closeQuietly(sourceChannel);
@@ -98,7 +97,7 @@ public final class ChunkedCopy {
                 tasks.add(() -> copyRange(sourceChannel, destinationChannel, start, end, listener));
             }
             ParallelTransfer.run(threads, tasks, null);
-            if (destinationChannel.size() != size)
+            if (sourceChannel.size() != size || source.length() != size || destinationChannel.size() != size)
                 throw new IOException("Copy size mismatch or source changed during copy");
             destinationChannel.force(true);
         } catch (Throwable e) {
@@ -112,7 +111,6 @@ public final class ChunkedCopy {
             closeQuietly(destinationChannel);
             // Delete only after the channels are released; cancelling an
             // unopened destination never removes an older file by accident.
-
         }
     }
 
