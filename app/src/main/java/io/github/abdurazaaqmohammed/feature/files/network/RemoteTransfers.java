@@ -196,7 +196,6 @@ public final class RemoteTransfers {
             file.seek(start + sent);
             file.write(buffer, offset, length);
             sent += length;
-            received.addAndGet(length);
             if (listener != null) listener.onBytes(length);
         }
     }

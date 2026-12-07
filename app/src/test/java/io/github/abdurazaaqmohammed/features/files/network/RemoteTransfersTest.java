@@ -99,6 +99,45 @@ public class RemoteTransfersTest {
         assertEquals(0, client.deletes);
     }
 
+    private static MemoryClient rangedClient(byte[] content) {
+        MemoryClient client = new MemoryClient();
+        client.files.put("source", content);
+        return new MemoryClient() {
+            @Override public RemoteEntry stat(String path) { return client.stat(path); }
+            @Override public boolean supportsRanges() { return true; }
+            @Override public void downloadRange(String path, long offset, long length, OutputStream output) throws IOException {
+                output.write(content, (int) offset, (int) length);
+            }
+        };
+    }
+
+    @Test public void completeChunkedDownloadPublishesBytesAndProgress() throws Exception {
+        byte[] content = new byte[8 * 1024 * 1024 + 123];
+        for (int i = 0; i < content.length; i++) content[i] = (byte) (i * 31);
+        MemoryClient client = rangedClient(content);
+        File output = new File(temporary.getRoot(), "destination");
+        long[] progress = {0};
+        RemoteTransfers.downloadTree(java.util.Arrays.asList(client, client), client.stat("source"), output,
+                new io.github.abdurazaaqmohammed.util.io.FileUtils.TransferListener() {
+                    @Override public void onFile(File source, File target) {}
+                    @Override public void onBytes(long n) { synchronized (progress) { progress[0] += n; } }
+                });
+        assertArrayEquals(content, Files.readAllBytes(output.toPath()));
+        assertEquals(content.length, progress[0]);
+    }
+
+    @Test public void cancelledRangeDownloadPublishesNothing() throws Exception {
+        MemoryClient client = rangedClient(new byte[8 * 1024 * 1024]);
+        File output = new File(temporary.getRoot(), "destination");
+        assertThrows(RuntimeException.class, () -> RemoteTransfers.downloadTree(java.util.Arrays.asList(client, client),
+                client.stat("source"), output, new io.github.abdurazaaqmohammed.util.io.FileUtils.TransferListener() {
+                    @Override public void onFile(File source, File target) {}
+                    @Override public void onBytes(long n) { throw new RuntimeException("cancelled"); }
+                }));
+        assertFalse(output.exists());
+        assertEquals(0, temporary.getRoot().list().length);
+    }
+
     @Test public void conflictsPreserveBothFiles() throws Exception {
         MemoryClient client = new MemoryClient();
         client.files.put("source", new byte[]{1});
